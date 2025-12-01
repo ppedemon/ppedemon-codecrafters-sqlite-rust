@@ -1,6 +1,9 @@
 use anyhow::{Result, bail};
 use std::fs::File;
-use std::io::{SeekFrom, prelude::*};
+
+mod page;
+mod select;
+mod varint;
 
 fn main() -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
@@ -23,7 +26,12 @@ fn main() -> Result<()> {
                 print!("{} ", table);
             }
         }
-        _ => bail!("Missing or invalid command passed: {}", command),
+        _ => {
+            let tokens: Vec<&str> = command.split_whitespace().collect();
+            let table_name = *tokens.last().unwrap();
+            let result = count(&args[1], table_name)?;
+            println!("{}", result);
+        },
     }
 
     Ok(())
@@ -31,158 +39,52 @@ fn main() -> Result<()> {
 
 fn dbinfo(database_path: &str) -> Result<(u16, u16)> {
     let mut file = File::open(database_path)?;
-    let mut header = [0; 112];
-    file.read_exact(&mut header)?;
-
-    let page_size = u16::from_be_bytes([header[16], header[17]]);
-    let cell_number = u16::from_be_bytes([header[103], header[104]]);
-
-    Ok((page_size, cell_number))
+    let db_header = page::DbHeader::from_file(&mut file)?;
+    let page_size = db_header.get_page_size();
+    let page = page::BTreePage::from_file(&mut file, &db_header, 1)?;
+    Ok((page_size, page.page_header.num_cells))
 }
 
 fn table_names(database_path: &str) -> Result<Vec<String>> {
-    // Read DB header
     let mut file = File::open(database_path)?;
-    let mut header = [0; 100];
-    file.read_exact(&mut header)?;
+    let db_header = page::DbHeader::from_file(&mut file)?;
 
-    // Get page size, read page
-    let page_size = u16::from_be_bytes([header[16], header[17]]);
-    let mut page = vec![0; page_size as usize];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(page.as_mut_slice())?;
+    let select_spec = select::SelectSpec::empty().with_col(select::ColSpec::Column(1));
+    let result = select::select(
+        &mut file,
+        &db_header,
+        None,
+        &select_spec,
+        &select::WhereSpec::All,
+    )?;
 
+    let mut results: Vec<String> = Vec::new();
+    for row in &result {
+        let table_name = row.get(0).unwrap().to_string();
+        results.push(table_name);
+    }
 
-    // Grab # of cells from page header
-    let page_type = page[100];
-    let header_size = if page_type == 0x0a || page_type == 0x0d { 8 } else { 12 };
-    let cell_count = u16::from_be_bytes([page[103], page[104]]);
-
-    // Extract table name from each cell
-    let mut table_names = Vec::with_capacity(cell_count as usize);
-    (0..cell_count).for_each(|i| {
-        let cell_array_offset = 100 + header_size + (i as usize) * 2;
-        let cell_offset = u16::from_be_bytes([page[cell_array_offset], page[cell_array_offset + 1]]) as usize;
-        let table_name = process_cell(page.as_slice(), cell_offset, 1).unwrap();
-        table_names.push(table_name.to_string());
-    });
-
-    Ok(table_names)
+    Ok(results)
 }
 
-fn process_cell(page: &[u8], cell_offset: usize, col_num: usize) -> Result<&str> {
-    let mut offset = cell_offset;
-    let (_, len) = varint(&page[offset..]);
-    offset += len;
-    let (_, len) = varint(&page[offset..]);
-    offset += len;
-    process_record(page, offset, col_num)
-}
+fn count(database_path: &str, table_name: &str) -> Result<u64> {
+    let mut file = File::open(database_path)?;
+    let db_header = page::DbHeader::from_file(&mut file)?;
 
-fn process_record(page: &[u8], record_offset: usize, col_num: usize) -> Result<&str> {
-    let mut offset = record_offset;
-    let (header_size, len) = varint(&page[offset..]);
-    offset += len;
-    let header_end = record_offset + (header_size as usize);
+    let agg = select::AggSpec::Count(select::ColSpec::Star);
+    let select_spec = select::SelectSpec::empty().with_agg(agg);
 
-    let mut col_offset: usize = 0;
+    let result = select::select(
+        &mut file,
+        &db_header,
+        Some(table_name),
+        &select_spec,
+        &select::WhereSpec::All,
+    )?;
 
-    let mut col: usize = 0;
-    while offset < header_end {
-        let (serial_type, len) = varint(&page[offset..]);
-        let col_len = serial_type_len(serial_type);
-
-        if col == col_num {
-            let data_start = header_end + col_offset;
-            let data_end = data_start + col_len;
-            let data = &page[data_start..data_end];
-            return Ok(std::str::from_utf8(data)?);
-        }
-
-        col_offset += col_len;
-        offset += len;
-        col += 1;
+    if result.len() != 1 || result[0].len() != 1 {
+        bail!("Unexpected result from COUNT query");
     }
 
-    bail!("Column number {} not found", col_num);
-}
-
-fn serial_type_len(serial_type: i64) -> usize {
-    match serial_type {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 4,
-        5 => 6,
-        6 => 8,
-        7 => 8,
-        8 => 0,
-        9 => 0,
-        n if n >= 12 && n % 2 == 0 => ((n - 12) / 2) as usize,
-        n if n >= 13 && n % 2 == 1 => ((n - 13) / 2) as usize,
-        _ => 0,
-    }
-}
-
-#[allow(dead_code)]
-fn varint(buf: &[u8]) -> (i64, usize) {
-    let mut value = 0u64;
-    let mut length = 0;
-
-    for &byte in buf.iter().take(8) {
-        value = (value << 7) | (byte as u64 & 0x7F);
-        length += 1;
-        if byte & 0x80 == 0 {
-            return (value as i64, length);
-        }
-    }
-
-    value = (value << 8) | (buf[8] as u64);
-    length += 1;
-
-    (value as i64, length)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_varint() {
-        let data = [0b10000010, 0b00000001];
-        let (value, length) = varint(&data);
-        assert_eq!(value, 257);
-        assert_eq!(length, 2);
-    }
-
-    #[test]
-    fn test_varint_single_byte() {
-        let data = [0b00000010];
-        let (value, length) = varint(&data);
-        assert_eq!(value, 2);
-        assert_eq!(length, 1);
-    }
-
-    #[test]
-    fn test_varint_eight_bytes() {
-        let data = [
-            0b10000001, 0b10000001, 0b10000001, 0b10000001, 0b10000001, 0b10000001, 0b10000001,
-            0b00000001,
-        ];
-        let (value, length) = varint(&data);
-        assert_eq!(value, 0x02040810204081);
-        assert_eq!(length, 8);
-    }
-
-    #[test]
-    fn test_varint_nine_bytes() {
-        let data = [
-            0b10000001, 0b10000001, 0b10000001, 0b10000001, 0b10000001, 0b10000001, 0b10000001,
-            0b10000001, 0b00001111,
-        ];
-        let (value, length) = varint(&data);
-        assert_eq!(value, 0x020408102040810f);
-        assert_eq!(length, 9);
-    }
+    result[0][0].to_integer()
 }
