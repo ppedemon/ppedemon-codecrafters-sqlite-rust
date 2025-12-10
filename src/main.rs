@@ -81,7 +81,13 @@ fn exec_query<T: AsRef<str> + Display>(database_path: &str, query: T) {
 
 fn print_result(result: &[Vec<page::Column>]) {
     for row in result {
+        let mut first = true;
         for column in row {
+            if first {
+                first = false;
+            } else {
+                print!("|");
+            }
             print!("{}", column);
         }
         println!();
