@@ -13,15 +13,6 @@ pub enum ColSpec {
     Column(usize),
 }
 
-impl ColSpec {
-    pub fn matches_column(&self, col_index: usize) -> bool {
-        match self {
-            ColSpec::Star => true,
-            ColSpec::Column(idx) => *idx == col_index,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum AggSpec {
     Count(ColSpec),
@@ -127,12 +118,6 @@ impl SelectSpec {
         self
     }
 
-    pub fn matches_column(&self, col_index: usize) -> bool {
-        self.col_specs
-            .iter()
-            .any(|spec| spec.matches_column(col_index))
-    }
-
     pub fn satisfied_by(
         &self,
         schema_opt: Option<&CreateTableStatement>,
@@ -171,9 +156,14 @@ pub fn exec_select(
     for cell in page.cells {
         if select_spec.satisfied_by(schema, &cell.record)? {
             let mut selected_columns: Vec<page::Column> = Vec::new();
-            for (i, column) in cell.record.columns.iter().enumerate() {
-                if select_spec.matches_column(i) {
-                    selected_columns.push(column.clone());
+            for col_spec in &select_spec.col_specs {
+                match col_spec {
+                    ColSpec::Star => {
+                        cell.record.columns.iter().for_each(|col| selected_columns.push(col.clone()));
+                    }
+                    ColSpec::Column(i) => {
+                        selected_columns.push(cell.record.columns[*i].clone());
+                    }
                 }
             }
             results.push(selected_columns);

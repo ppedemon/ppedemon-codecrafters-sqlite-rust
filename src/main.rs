@@ -93,29 +93,3 @@ fn print_result(result: &[Vec<page::Column>]) {
         println!();
     }
 }
-
-// fn count(database_path: &str, table_name: &str) -> Result<u64> {
-//     let mut file = File::open(database_path)?;
-//     let db_header = page::DbHeader::from_file(&mut file)?;
-
-//     let query = 
-//     let stmt = parse_query("SELECT COUNT(*) FROM" ++ );
-
-//     let agg = select::AggSpec::Count(select::ColSpec::Star);
-//     let select_spec = select::SelectSpec::for_table(table_name).with_agg(agg);
-
-//     let result = select::select(
-//         &mut file,
-//         &db_header,
-//         &select_spec
-//     )?;
-
-//     if result.len() != 1 || result[0].len() != 1 {
-//         bail!("Unexpected result from COUNT query");
-//     }
-
-//     let schema_def = schema::get_schema(&mut file, &db_header, table_name)?;
-//     println!("Schema for table {} is: {}", table_name, schema_def);
-
-//     result[0][0].to_integer()
-// }
