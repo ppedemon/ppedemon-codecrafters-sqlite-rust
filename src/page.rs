@@ -1,8 +1,8 @@
-use anyhow::{Result, bail};
-use std::fmt;
+use anyhow::*;
 use std::fs::File;
 use std::io::{SeekFrom, prelude::*};
 
+use crate::record::Record;
 use crate::varint;
 
 pub struct DbHeader {
@@ -32,11 +32,9 @@ impl DbHeader {
     }
 }
 
-#[allow(dead_code)]
-pub struct BTreePage {
-    pub page_header: BTreePgHdr,
-    pub cells: Vec<BTreeLeafCell>,
-    pub reserved: Vec<u8>,
+pub enum BTreePage {
+    Leaf(Page<BTreeLeafCell>),
+    Interior(Page<BTreeInteriorCell>),
 }
 
 impl BTreePage {
@@ -49,26 +47,58 @@ impl BTreePage {
             &page[0..]
         };
 
-        let page_hdr = BTreePgHdr::from_page(page_bytes);
-        let cell_pointers = if page_hdr.rightmost_pointer.is_none() {
-            BTreePage::get_cell_pointers(&page_bytes[8..], &page_hdr)
+        let page_header = BTreePgHdr::from_page(page_bytes);
+        let cell_pointers = if page_header.rightmost_pointer.is_none() {
+            BTreePage::get_cell_pointers(&page_bytes[8..], &page_header)
         } else {
-            BTreePage::get_cell_pointers(&page_bytes[12..], &page_hdr)
+            BTreePage::get_cell_pointers(&page_bytes[12..], &page_header)
         };
 
-        let mut cells: Vec<BTreeLeafCell> = Vec::with_capacity(cell_pointers.len());
-        for cell_pointer in &cell_pointers {
-            let cell = BTreeLeafCell::from_page(&page, db_header, *cell_pointer as usize)?;
-            cells.push(cell);
-        }
-
         let reserved = page[page.len() - (db_header.get_reserved_space_size() as usize)..].to_vec();
+        
+        match page_header.page_type {
+            0x0D => {
+                let mut cells: Vec<BTreeLeafCell> = Vec::with_capacity(cell_pointers.len());
+                for cell_pointer in &cell_pointers {
+                    let cell = BTreeLeafCell::from_page(&page, db_header, *cell_pointer as usize)?;
+                    cells.push(cell);
+                }
+                Ok(BTreePage::Leaf(Page::<BTreeLeafCell> {
+                    page_header,
+                    cells,
+                    reserved,
+                }))
+            }
+            0x05 => {
+                let mut cells: Vec<BTreeInteriorCell> = Vec::with_capacity(cell_pointers.len());
+                for cell_pointer in &cell_pointers {
+                    let cell = BTreeInteriorCell::from_page(&page[*cell_pointer as usize..]);
+                    cells.push(cell);
+                }
 
-        Ok(BTreePage {
-            page_header: page_hdr,
-            cells,
-            reserved,
-        })
+                Ok(BTreePage::Interior(Page::<BTreeInteriorCell> {
+                    page_header,
+                    cells, 
+                    reserved,
+                }))
+            }
+            _ => bail!("Unsuported page type {}", page_header.page_type),
+        }
+    }
+
+    pub fn num_cells(&self) -> u16 {
+        match self {
+            BTreePage::Leaf(page) => page.get_header().num_cells,
+            BTreePage::Interior(page) => page.get_header().num_cells,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn page_type(&self) -> u8 {
+        match self {
+            BTreePage::Leaf(page) => page.get_header().page_type,
+            BTreePage::Interior(page) => page.get_header().page_type,
+        }
     }
 
     fn read_page(file: &mut File, page_number: u64, page_size: u16) -> Result<Vec<u8>> {
@@ -79,7 +109,7 @@ impl BTreePage {
         Ok(page)
     }
 
-    pub fn get_cell_pointers(page: &[u8], pg_hdr: &BTreePgHdr) -> Vec<u16> {
+    fn get_cell_pointers(page: &[u8], pg_hdr: &BTreePgHdr) -> Vec<u16> {
         let mut pointers = Vec::with_capacity(pg_hdr.num_cells as usize);
         for i in 0..pg_hdr.num_cells {
             let offset = i as usize * 2;
@@ -87,6 +117,19 @@ impl BTreePage {
             pointers.push(pointer);
         }
         pointers
+    }
+}
+
+#[allow(dead_code)]
+pub struct Page<C> {
+    pub page_header: BTreePgHdr,
+    pub cells: Vec<C>,
+    pub reserved: Vec<u8>,
+}
+
+impl<C> Page<C> {
+    pub fn get_header(&self) -> &BTreePgHdr {
+        &self.page_header
     }
 }
 
@@ -167,164 +210,17 @@ impl BTreeLeafCell {
     }
 }
 
-pub struct Record {
-    pub columns: Vec<Column>,
+
+#[allow(unused)]
+pub struct BTreeInteriorCell {
+    pub child_page_number: u32,
+    pub rowid: i64,
 }
 
-impl<'a> Record {
-    pub fn new(payload: &[u8]) -> Result<Self> {
-        let mut columns: Vec<Column> = Vec::new();
-
-        let (header_len, len) = varint::varint(&payload);
-        let mut offset: usize = len;
-        let mut data_offset: usize = header_len as usize;
-
-        while offset < header_len as usize {
-            let (serial_type, len) = varint::varint(&payload[offset..]);
-            let size = Record::serial_type_len(serial_type);
-            let column = Record::extract_column(&payload, serial_type as usize, data_offset)?;
-            columns.push(column);
-            data_offset += size;
-            offset += len;
-        }
-
-        let record = Record { columns };
-        Ok(record)
-    }
-
-    fn serial_type_len(serial_type: i64) -> usize {
-        match serial_type {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            4 => 4,
-            5 => 6,
-            6 => 8,
-            7 => 8,
-            8 => 0,
-            9 => 0,
-            n if n >= 12 && n % 2 == 0 => ((n - 12) / 2) as usize,
-            n if n >= 13 && n % 2 == 1 => ((n - 13) / 2) as usize,
-            _ => 0,
-        }
-    }
-
-    fn extract_column(bytes: &'a [u8], serial_type: usize, data_offset: usize) -> Result<Column> {
-        let col = match serial_type {
-            0 => Column::Null,
-            1 => Column::U8(bytes[data_offset]),
-            2 => Column::U16(u16::from_be_bytes([
-                bytes[data_offset],
-                bytes[data_offset + 1],
-            ])),
-            3 => Column::U24(u32::from_be_bytes([
-                0,
-                bytes[data_offset],
-                bytes[data_offset + 1],
-                bytes[data_offset + 2],
-            ])),
-            4 => Column::U32(u32::from_be_bytes([
-                bytes[data_offset],
-                bytes[data_offset + 1],
-                bytes[data_offset + 2],
-                bytes[data_offset + 3],
-            ])),
-            5 => Column::U48(u64::from_be_bytes([
-                0,
-                0,
-                bytes[data_offset],
-                bytes[data_offset + 1],
-                bytes[data_offset + 2],
-                bytes[data_offset + 3],
-                bytes[data_offset + 4],
-                bytes[data_offset + 5],
-            ])),
-            6 => Column::U64(u64::from_be_bytes([
-                bytes[data_offset],
-                bytes[data_offset + 1],
-                bytes[data_offset + 2],
-                bytes[data_offset + 3],
-                bytes[data_offset + 4],
-                bytes[data_offset + 5],
-                bytes[data_offset + 6],
-                bytes[data_offset + 7],
-            ])),
-            7 => Column::F64(f64::from_bits(u64::from_be_bytes([
-                bytes[data_offset],
-                bytes[data_offset + 1],
-                bytes[data_offset + 2],
-                bytes[data_offset + 3],
-                bytes[data_offset + 4],
-                bytes[data_offset + 5],
-                bytes[data_offset + 6],
-                bytes[data_offset + 7],
-            ]))),
-            8 => Column::Zero,
-            9 => Column::One,
-            n if n >= 12 && n % 2 == 0 => {
-                let size = (n - 12) / 2;
-                Column::Blob(bytes[data_offset..data_offset + size as usize].to_vec())
-            }
-            n if n >= 13 && n % 2 == 1 => {
-                let size = (n - 13) / 2;
-                let vec = bytes[data_offset..data_offset + size as usize].to_vec();
-                match String::from_utf8(vec) {
-                    Ok(s) => Column::Text(s),
-                    Err(e) => bail!("Invalid UTF-8 in TEXT column: {}", e),
-                }
-            }
-            _ => bail!("Unknown serial type: {}", serial_type),
-        };
-        Ok(col)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Column {
-    Null,
-    U8(u8),
-    U16(u16),
-    U24(u32),
-    U32(u32),
-    U48(u64),
-    U64(u64),
-    F64(f64),
-    Zero,
-    One,
-    Blob(Vec<u8>),
-    Text(String),
-}
-
-impl fmt::Display for Column {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Column::Null => f.write_str("NULL"),
-            Column::U8(v) => write!(f, "{}", v),
-            Column::U16(v) => write!(f, "{}", v),
-            Column::U24(v) => write!(f, "{}", v),
-            Column::U32(v) => write!(f, "{}", v),
-            Column::U48(v) => write!(f, "{}", v),
-            Column::U64(v) => write!(f, "{}", v),
-            Column::F64(v) => write!(f, "{}", v),
-            Column::Zero => f.write_str("0"),
-            Column::One => f.write_str("1"),
-            Column::Blob(v) => write!(f, "BLOB({:?})", v),
-            Column::Text(v) => f.write_str(v.as_str()),
-        }
-    }
-}
-
-impl Column {
-    pub fn to_integer(&self) -> Result<u64> {
-        match self {
-            Column::U8(v) => Ok(*v as u64),
-            Column::U16(v) => Ok(*v as u64),
-            Column::U24(v) => Ok(*v as u64),
-            Column::U32(v) => Ok(*v as u64),
-            Column::U48(v) => Ok(*v as u64),
-            Column::U64(v) => Ok(*v),
-            _ => bail!("Unexpected column for to_integer(): {}", &self),
-        }
+impl BTreeInteriorCell {
+    pub fn from_page(page: &[u8]) -> Self {
+        let cell_ptr = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
+        let (rowid, _) = varint::varint(&page[4..]);
+        Self { child_page_number: cell_ptr, rowid }
     }
 }

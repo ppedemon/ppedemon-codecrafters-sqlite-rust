@@ -2,8 +2,10 @@ use anyhow::{Result, bail};
 use nom_sql::{SqlQuery, parse_query};
 use std::{fmt::Display, fs::File};
 
+mod column;
 mod condition;
 mod page;
+mod record;
 mod schema;
 mod select;
 mod varint;
@@ -42,7 +44,7 @@ fn dbinfo(database_path: &str) -> Result<(u16, u16)> {
     let db_header = page::DbHeader::from_file(&mut file)?;
     let page_size = db_header.get_page_size();
     let page = page::BTreePage::from_file(&mut file, &db_header, 1)?;
-    Ok((page_size, page.page_header.num_cells))
+    Ok((page_size, page.num_cells()))
 }
 
 fn table_names(database_path: &str) -> Result<Vec<String>> {
@@ -50,7 +52,7 @@ fn table_names(database_path: &str) -> Result<Vec<String>> {
     let db_header = page::DbHeader::from_file(&mut file)?;
 
     let select_spec = select::SelectSpec::for_master_table().with_col(select::ColSpec::Column(1));
-    let result = select::exec_select(
+    let result = select::basic_select(
         &mut file,
         &db_header,
         None,
@@ -79,7 +81,7 @@ fn exec_query<T: AsRef<str> + Display>(database_path: &str, query: T) {
     }
 }
 
-fn print_result(result: &[Vec<page::Column>]) {
+fn print_result(result: &[Vec<column::Column>]) {
     for row in result {
         let mut first = true;
         for column in row {

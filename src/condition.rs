@@ -4,7 +4,7 @@ use nom_sql::{
     Real, SqlType,
 };
 
-use crate::page::Column;
+use crate::column::Column;
 use crate::select::index_in_schema;
 
 pub trait Eval {

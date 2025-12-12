@@ -1,10 +1,12 @@
-use std::fs::File;
-
 use anyhow::*;
 use nom_sql::*;
 
+use crate::column;
 use crate::condition::Eval;
 use crate::page;
+use crate::page::BTreeLeafCell;
+use crate::page::BTreePage;
+use crate::record;
 use crate::schema;
 
 #[derive(Clone, Debug)]
@@ -19,7 +21,7 @@ pub enum AggSpec {
 }
 
 impl AggSpec {
-    pub fn eval(&self, records: &Vec<Vec<page::Column>>) -> page::Column {
+    pub fn eval(&self, records: &Vec<Vec<column::Column>>) -> column::Column {
         match self {
             AggSpec::Count(col_spec) => {
                 let count = records
@@ -28,10 +30,10 @@ impl AggSpec {
                         ColSpec::Star => true,
                         ColSpec::Column(idx) => record
                             .get(*idx)
-                            .is_some_and(|col| col != &page::Column::Null),
+                            .is_some_and(|col| col != &column::Column::Null),
                     })
                     .count();
-                page::Column::U64(count as u64)
+                column::Column::U64(count as u64)
             }
         }
     }
@@ -40,12 +42,12 @@ impl AggSpec {
 #[derive(Clone, Debug)]
 pub enum WhereSpec {
     None,
-    Prim(usize, page::Column),
+    Prim(usize, column::Column),
     Rich(ConditionExpression),
 }
 
 impl WhereSpec {
-    pub fn prim(col_index: usize, column: page::Column) -> Self {
+    pub fn prim(col_index: usize, column: column::Column) -> Self {
         WhereSpec::Prim(col_index, column)
     }
 
@@ -56,7 +58,7 @@ impl WhereSpec {
     pub fn satisfied_by(
         &self,
         schema_opt: Option<&CreateTableStatement>,
-        row: &page::Record,
+        row: &record::Record,
     ) -> Result<bool> {
         match self {
             WhereSpec::None => Ok(true),
@@ -121,7 +123,7 @@ impl SelectSpec {
     pub fn satisfied_by(
         &self,
         schema_opt: Option<&CreateTableStatement>,
-        record: &page::Record,
+        record: &record::Record,
     ) -> Result<bool> {
         self.where_spec.satisfied_by(schema_opt, record)
     }
@@ -131,49 +133,63 @@ pub fn select(
     file: &mut std::fs::File,
     db_header: &page::DbHeader,
     stmt: &SelectStatement,
-) -> Result<Vec<Vec<page::Column>>> {
-    let adapted_select = adapt(file, db_header, &stmt)?;
-    if let Some(ref table) = adapted_select.table_name {
-        let schema = schema::get_schema(file, db_header, table)?;
-        exec_select(file, db_header, Some(&schema), &adapted_select)
-    } else {
-        bail!("Invalid select statement {}", stmt)
-    }
+) -> Result<Vec<Vec<column::Column>>> {
+    let table = get_table_name(stmt)?;
+    let schema = schema::get_schema(file, db_header, table)?;
+    let adapted_select = adapt(&schema, &stmt)?;
+    basic_select(file, db_header, Some(&schema), &adapted_select)
 }
 
-pub fn exec_select(
+pub fn basic_select(
     file: &mut std::fs::File,
     db_header: &page::DbHeader,
     schema: Option<&CreateTableStatement>,
     select_spec: &SelectSpec,
-) -> Result<Vec<Vec<page::Column>>> {
-    let mut results: Vec<Vec<page::Column>> = Vec::new();
+) -> Result<Vec<Vec<column::Column>>> {
+    let mut results: Vec<Vec<column::Column>> = Vec::new();
 
     let table_name = select_spec.table_name.as_ref().map(|t| t.as_ref());
-    let initial_page_number = schema::get_root_page(file, db_header, table_name)?;
-    let page = page::BTreePage::from_file(file, db_header, initial_page_number)?;
+    let root_page_number = schema::get_root_page(file, db_header, table_name)?;
+    let page = page::BTreePage::from_file(file, db_header, root_page_number)?;
 
-    for cell in page.cells {
-        if select_spec.satisfied_by(schema, &cell.record)? {
-            let mut selected_columns: Vec<page::Column> = Vec::new();
-            for col_spec in &select_spec.col_specs {
-                match col_spec {
-                    ColSpec::Star => {
-                        cell.record.columns.iter().for_each(|col| selected_columns.push(col.clone()));
-                    }
-                    ColSpec::Column(i) => {
-                        selected_columns.push(cell.record.columns[*i].clone());
+    let mut stack = Vec::<(BTreePage, Option<u16>)>::with_capacity(10);
+    stack.push((page, Some(0)));
+
+    while !stack.is_empty() {
+        let (page, index_opt) = stack.pop().unwrap();
+        match page {
+            page::BTreePage::Leaf(leaf_page) => {
+                let mut collected = collect_leaf_cells(leaf_page.cells, schema, select_spec)?;
+                results.append(&mut collected);
+            }
+            page::BTreePage::Interior(interior_page) => match index_opt {
+                None => {
+                    if let Some(page_number) = interior_page.get_header().rightmost_pointer {
+                        let next_page =
+                            page::BTreePage::from_file(file, db_header, page_number as u64)?;
+                        stack.push((next_page, Some(0)));
                     }
                 }
-            }
-            results.push(selected_columns);
-        }
+                Some(index) => {
+                    let next_index = if index + 1 == interior_page.get_header().num_cells {
+                        None
+                    } else {
+                        Some(index + 1)
+                    };
+                    let page_number = interior_page.cells[index as usize].child_page_number;
+                    stack.push((page::BTreePage::Interior(interior_page), next_index));
+                    let next_page =
+                        page::BTreePage::from_file(file, db_header, page_number as u64)?;
+                    stack.push((next_page, Some(0)));
+                }
+            },
+        };
     }
 
     if select_spec.agg_specs.len() == 0 {
         Ok(results)
     } else {
-        let mut agg_results: Vec<page::Column> = Vec::new();
+        let mut agg_results: Vec<column::Column> = Vec::new();
         for agg_spec in &select_spec.agg_specs {
             agg_results.push(agg_spec.eval(&results));
         }
@@ -181,16 +197,53 @@ pub fn exec_select(
     }
 }
 
-fn adapt(
-    db_file: &mut File,
-    db_header: &page::DbHeader,
-    stmt: &SelectStatement,
-) -> Result<SelectSpec> {
+fn collect_leaf_cells(
+    cells: Vec<BTreeLeafCell>,
+    schema: Option<&CreateTableStatement>,
+    select_spec: &SelectSpec,
+) -> Result<Vec<Vec<column::Column>>> {
+    let mut results: Vec<Vec<column::Column>> = Vec::new();
+    for cell in cells {
+        if select_spec.satisfied_by(schema, &cell.record)? {
+            let mut selected_columns: Vec<column::Column> = Vec::new();
+            for col_spec in &select_spec.col_specs {
+                match col_spec {
+                    ColSpec::Star => {
+                        cell.record.columns.iter().enumerate().for_each(|(i, col)| {
+                            if schema.is_some_and(|sc| schema::index_is_rowid(i, sc)) {
+                                selected_columns.push(column::Column::U64(cell.rowid as u64));
+                            } else {
+                                selected_columns.push(col.clone());
+                            }
+                        });
+                    }
+                    ColSpec::Column(i) => {
+                        if schema.is_some_and(|sc| schema::index_is_rowid(*i, sc)) {
+                            selected_columns.push(column::Column::U64(cell.rowid as u64));
+                        } else {
+                            selected_columns.push(cell.record.columns[*i].clone());
+                        }
+                    }
+                }
+            }
+            results.push(selected_columns);
+        }
+    }
+    Ok(results)
+}
+
+fn get_table_name(stmt: &SelectStatement) -> Result<&str> {
+    if stmt.tables.len() > 1 {
+        bail!("Unsupported select from multiple tables {}", stmt);
+    }
+    Ok(stmt.tables[0].name.as_ref())
+}
+
+fn adapt(schema: &CreateTableStatement, stmt: &SelectStatement) -> Result<SelectSpec> {
     if stmt.tables.len() > 1 {
         bail!("Select from tables not suppored");
     };
     let table_name: &str = stmt.tables[0].name.as_ref();
-    let table_schema = &schema::get_schema(db_file, db_header, table_name)?;
 
     let (cols, aggs): (Vec<_>, Vec<_>) = stmt.fields.iter().partition(|&field| match field {
         FieldDefinitionExpression::All | FieldDefinitionExpression::AllInTable(_) => true,
@@ -205,9 +258,7 @@ fn adapt(
             FieldDefinitionExpression::AllInTable(table) if table == table_name => {
                 Ok(acc.with_col(ColSpec::Star))
             }
-            FieldDefinitionExpression::Col(column) => {
-                Ok(acc.with_col(to_colspec(column, table_schema)?))
-            }
+            FieldDefinitionExpression::Col(column) => Ok(acc.with_col(to_colspec(column, schema)?)),
             other => bail!("Field definition not supported: {}", other),
         },
     )?;
@@ -215,9 +266,7 @@ fn adapt(
     let spec_with_aggs = aggs
         .iter()
         .try_fold(spec_with_cols, |acc, &field| match field {
-            FieldDefinitionExpression::Col(column) => {
-                Ok(acc.with_agg(to_aggspec(column, table_schema)?))
-            }
+            FieldDefinitionExpression::Col(column) => Ok(acc.with_agg(to_aggspec(column, schema)?)),
             other => bail!("Field definition not supported: {}", other),
         })?;
 
