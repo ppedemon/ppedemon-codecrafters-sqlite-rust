@@ -1,7 +1,8 @@
 use anyhow::*;
 use std::fmt;
+use ordered_float::OrderedFloat;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, PartialOrd, Eq, Ord)]
 pub enum Column {
     Null,
     U8(u8),
@@ -10,7 +11,7 @@ pub enum Column {
     U32(u32),
     U48(u64),
     U64(u64),
-    F64(f64),
+    F64(OrderedFloat<f64>),
     Zero,
     One,
     Blob(Vec<u8>),
@@ -35,6 +36,10 @@ impl fmt::Display for Column {
         }
     }
 }
+
+// impl Ord for Column {
+
+// }
 
 impl Column {
     pub fn to_integer(&self) -> Result<u64> {

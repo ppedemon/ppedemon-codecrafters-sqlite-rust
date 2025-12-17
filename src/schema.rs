@@ -17,8 +17,11 @@ pub fn get_root_page(
         Some(name) => {
             let select_spec = select::SelectSpec::for_master_table()
                 .with_col(select::ColSpec::Column(3))
-                .with_cond(select::WhereSpec::Prim(1, column::Column::Text(name.to_string())));
-            let result = select::basic_select(file, db_header, None, &select_spec)?;
+                .with_cond(select::WhereSpec::Prim(vec![(
+                    1,
+                    column::Column::Text(name.to_string()),
+                )]));
+            let result = select::full_scan_select(file, db_header, None, &select_spec)?;
             assert!(
                 result.len() == 1,
                 "Expected exactly one table named {}",
@@ -42,7 +45,7 @@ pub fn get_schema<T: AsRef<str>>(
     db_header: &page::DbHeader,
     table_name: T,
 ) -> Result<CreateTableStatement> {
-    let query_result = select::basic_select(
+    let query_result = select::full_scan_select(
         db_file,
         &db_header,
         None,
@@ -59,11 +62,13 @@ pub fn get_schema<T: AsRef<str>>(
         _ => bail!("Invalid schema definition for {}", table_name.as_ref()),
     };
 
-    // Sad: create table query are not parsed corectly by nom_sql, the replacements below fix this
+    // Sad: create table queries are not parsed corectly by nom_sql, the replacements below fix this
+    // Also: Who THE FUCK defines column names with spaces!?
     let schema = parse_schema(
         schema_def
             .replace("autoincrement", "auto_increment")
             .replace(r#"""#, "")
+            .replace("size range", "size_range")
             .as_ref(),
     )?;
 
@@ -77,13 +82,19 @@ pub fn index_is_rowid(index: usize, schema: &CreateTableStatement) -> bool {
             return true;
         }
         if let Some(keys) = &schema.keys {
-            return keys.iter().any(|k| {
-                match k {
-                    TableKey::PrimaryKey(cols) => cols.len() == 1 && cols[0].name == column.column.name,
-                    _ => false
-                }
+            return keys.iter().any(|k| match k {
+                TableKey::PrimaryKey(cols) => cols.len() == 1 && cols[0].name == column.column.name,
+                _ => false,
             });
         }
     }
     false
+}
+
+pub fn index_in_schema(column_name: &str, schema: &CreateTableStatement) -> Result<usize> {
+    schema
+        .fields
+        .iter()
+        .position(|field| field.column.name == column_name)
+        .ok_or_else(|| anyhow!("Column not in schema: {}", column_name))
 }

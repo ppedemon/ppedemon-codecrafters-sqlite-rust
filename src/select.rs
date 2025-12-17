@@ -1,11 +1,11 @@
 use anyhow::*;
 use nom_sql::*;
+use std::collections::HashSet;
 
 use crate::column;
-use crate::condition::Eval;
-use crate::page;
-use crate::page::BTreeLeafCell;
-use crate::page::BTreePage;
+use crate::condition::{ConditionLiterals, Eval, literal_to_col};
+use crate::index::{CreateIndexStatement, index_for};
+use crate::page::{BTreeLeafCell, BTreePage, DbHeader, Page};
 use crate::record;
 use crate::schema;
 
@@ -42,13 +42,17 @@ impl AggSpec {
 #[derive(Clone, Debug)]
 pub enum WhereSpec {
     None,
-    Prim(usize, column::Column),
+    Prim(Vec<(usize, column::Column)>),
     Rich(ConditionExpression),
 }
 
 impl WhereSpec {
     pub fn prim(col_index: usize, column: column::Column) -> Self {
-        WhereSpec::Prim(col_index, column)
+        WhereSpec::Prim(vec![(col_index, column)])
+    }
+
+    pub fn prim_many(pairs: Vec<(usize, column::Column)>) -> Self {
+        WhereSpec::Prim(pairs)
     }
 
     pub fn rich(exp: ConditionExpression) -> Self {
@@ -62,7 +66,9 @@ impl WhereSpec {
     ) -> Result<bool> {
         match self {
             WhereSpec::None => Ok(true),
-            WhereSpec::Prim(col_num, column) => Ok(row.columns[*col_num] == *column),
+            WhereSpec::Prim(cols) => Ok(cols
+                .iter()
+                .all(|(col_num, column)| row.columns[*col_num] == *column)),
             WhereSpec::Rich(exp) => {
                 if let Some(schema) = schema_opt {
                     let result = exp.eval(schema, &row.columns)?;
@@ -131,18 +137,63 @@ impl SelectSpec {
 
 pub fn select(
     file: &mut std::fs::File,
-    db_header: &page::DbHeader,
+    db_header: &DbHeader,
     stmt: &SelectStatement,
 ) -> Result<Vec<Vec<column::Column>>> {
     let table = get_table_name(stmt)?;
     let schema = schema::get_schema(file, db_header, table)?;
     let adapted_select = adapt(&schema, &stmt)?;
-    basic_select(file, db_header, Some(&schema), &adapted_select)
+
+    let result = if let Some((index_root, _)) = get_usable_index(file, db_header, stmt)? {
+        let (_, _, lit) = get_where_lits(stmt).iter().next().unwrap().clone();
+        let table_root = schema::get_root_page(file, db_header, Some(table))?;
+        index_select(
+            file,
+            db_header,
+            &schema,
+            &adapted_select.col_specs,
+            lit,
+            index_root,
+            table_root,
+        )
+    } else {
+        full_scan_select(file, db_header, Some(&schema), &adapted_select)
+    };
+
+    result.map(|records| process_aggregation(&adapted_select, records))
 }
 
-pub fn basic_select(
+fn get_where_lits(stmt: &SelectStatement) -> HashSet<(&str, &Operator, &Literal)> {
+    let where_cond = stmt.where_clause.as_ref();
+    where_cond.map_or(HashSet::new(), |ce| ce.literals())
+}
+
+fn get_usable_index(
     file: &mut std::fs::File,
-    db_header: &page::DbHeader,
+    db_header: &DbHeader,
+    stmt: &SelectStatement,
+) -> Result<Option<(u64, CreateIndexStatement)>> {
+    let cond_literals = get_where_lits(stmt);
+
+    // We only support indexing on a single condition
+    if cond_literals.len() != 1 {
+        return Ok(None);
+    }
+
+    let (col, op, _) = cond_literals.iter().next().unwrap();
+
+    // And the sole indexing condition must be: column = literal
+    if **op != Operator::Equal {
+        return Ok(None);
+    }
+
+    let table_name = get_table_name(stmt)?;
+    index_for(file, db_header, table_name, col)
+}
+
+pub fn full_scan_select(
+    file: &mut std::fs::File,
+    db_header: &DbHeader,
     schema: Option<&CreateTableStatement>,
     select_spec: &SelectSpec,
 ) -> Result<Vec<Vec<column::Column>>> {
@@ -150,7 +201,7 @@ pub fn basic_select(
 
     let table_name = select_spec.table_name.as_ref().map(|t| t.as_ref());
     let root_page_number = schema::get_root_page(file, db_header, table_name)?;
-    let page = page::BTreePage::from_file(file, db_header, root_page_number)?;
+    let page = BTreePage::from_file(file, db_header, root_page_number)?;
 
     let mut stack = Vec::<(BTreePage, Option<u16>)>::with_capacity(10);
     stack.push((page, Some(0)));
@@ -158,15 +209,14 @@ pub fn basic_select(
     while !stack.is_empty() {
         let (page, index_opt) = stack.pop().unwrap();
         match page {
-            page::BTreePage::Leaf(leaf_page) => {
-                let mut collected = collect_leaf_cells(leaf_page.cells, schema, select_spec)?;
+            BTreePage::Leaf(leaf_page) => {
+                let mut collected = collect_leaf_cells(&leaf_page, schema, select_spec)?;
                 results.append(&mut collected);
             }
-            page::BTreePage::Interior(interior_page) => match index_opt {
+            BTreePage::Interior(interior_page) => match index_opt {
                 None => {
                     if let Some(page_number) = interior_page.get_header().rightmost_pointer {
-                        let next_page =
-                            page::BTreePage::from_file(file, db_header, page_number as u64)?;
+                        let next_page = BTreePage::from_file(file, db_header, page_number as u64)?;
                         stack.push((next_page, Some(0)));
                     }
                 }
@@ -176,60 +226,282 @@ pub fn basic_select(
                     } else {
                         Some(index + 1)
                     };
-                    let page_number = interior_page.cells[index as usize].child_page_number;
-                    stack.push((page::BTreePage::Interior(interior_page), next_index));
-                    let next_page =
-                        page::BTreePage::from_file(file, db_header, page_number as u64)?;
+                    let cell_ptr = interior_page.cell_pointers[index as usize];
+                    let page_number = interior_page.cells[&cell_ptr].child_page_number;
+                    stack.push((BTreePage::Interior(interior_page), next_index));
+                    let next_page = BTreePage::from_file(file, db_header, page_number as u64)?;
                     stack.push((next_page, Some(0)));
                 }
             },
+            _ => bail!("Unexpected page type {}", page.page_type()),
         };
     }
 
+    Ok(results)
+}
+
+fn collect_leaf_cells(
+    leaf_page: &Page<BTreeLeafCell>,
+    schema: Option<&CreateTableStatement>,
+    select_spec: &SelectSpec,
+) -> Result<Vec<Vec<column::Column>>> {
+    let mut results: Vec<Vec<column::Column>> = Vec::new();
+    for cell_ptr in &leaf_page.cell_pointers {
+        let cell = &leaf_page.cells[cell_ptr];
+        if select_spec.satisfied_by(schema, &cell.record)? {
+            let selected_columns = collect_cells(
+                cell.rowid as u64,
+                &cell.record,
+                schema,
+                &select_spec.col_specs,
+            );
+            results.push(selected_columns);
+        }
+    }
+    Ok(results)
+}
+
+fn collect_cells(
+    rowid: u64,
+    record: &record::Record,
+    schema: Option<&CreateTableStatement>,
+    col_specs: &[ColSpec],
+) -> Vec<column::Column> {
+    let mut result = Vec::<column::Column>::new();
+    for col_spec in col_specs {
+        match col_spec {
+            ColSpec::Star => {
+                record.columns.iter().enumerate().for_each(|(i, col)| {
+                    if schema.is_some_and(|sc| schema::index_is_rowid(i, sc)) {
+                        result.push(column::Column::U64(rowid));
+                    } else {
+                        result.push(col.clone());
+                    }
+                });
+            }
+            ColSpec::Column(i) => {
+                if schema.is_some_and(|sc| schema::index_is_rowid(*i, sc)) {
+                    result.push(column::Column::U64(rowid));
+                } else {
+                    result.push(record.columns[*i].clone());
+                }
+            }
+        }
+    }
+    result
+}
+
+fn index_select(
+    file: &mut std::fs::File,
+    db_header: &DbHeader,
+    table_schema: &CreateTableStatement,
+    col_specs: &[ColSpec],
+    key_lit: &Literal,
+    index_root: u64,
+    table_root: u64,
+) -> Result<Vec<Vec<column::Column>>> {
+    let key_col = literal_to_col(key_lit)?;
+    let index_key = record::Record::from_columns(vec![key_col.clone(), column::Column::U8(0)]);
+    index_walk(
+        file,
+        db_header,
+        table_schema,
+        col_specs,
+        table_root,
+        index_root,
+        &index_key,
+        1,
+    )
+}
+
+#[derive(Debug)]
+enum PageState {
+    New,
+    At(usize),
+    Last(usize),
+}
+
+fn index_walk(
+    file: &mut std::fs::File,
+    db_header: &DbHeader,
+    table_schema: &CreateTableStatement,
+    col_specs: &[ColSpec],
+    table_root: u64,
+    index_root: u64,
+    key: &record::Record,
+    key_len: usize,
+) -> anyhow::Result<Vec<Vec<column::Column>>> {
+    let mut result = Vec::<Vec<column::Column>>::new();
+
+    let mut stack: Vec<(PageState, BTreePage)> = Vec::new();
+    let root_page = BTreePage::from_file(file, db_header, index_root)?;
+    stack.push((PageState::New, root_page));
+
+    while !stack.is_empty() {
+        let (st, curr_page) = stack.pop().unwrap();
+
+        match (st, curr_page) {
+            (PageState::New, BTreePage::IndexInterior(p)) => {
+                let r = p.cell_pointers.binary_search_by_key(key, |ptr| {
+                    let cell = &p.cells[ptr];
+                    cell.record.clone()
+                });
+                let i = r.unwrap_or_else(|i| i);
+                if i < p.cell_pointers.len() {
+                    let cell = &p.cells[&p.cell_pointers[i]];
+                    let page_number = cell.child_page_number as u64;
+                    let page = BTreePage::from_file(file, db_header, page_number)?;
+                    stack.push((PageState::At(i), BTreePage::IndexInterior(p)));
+                    stack.push((PageState::New, page));
+                } else {
+                    let page_number = p.page_header.rightmost_pointer.unwrap() as u64;
+                    let page = BTreePage::from_file(file, db_header, page_number)?;
+                    stack.push((PageState::New, page));
+                }
+            }
+            (PageState::At(i), BTreePage::IndexInterior(p)) => {
+                let mut found = false;
+                let cell = &p.cells[&p.cell_pointers[i]];
+                if cell.record.columns[0..key_len] == key.columns[0..key_len] {
+                    let cols = find_record(
+                        file,
+                        db_header,
+                        table_schema,
+                        col_specs,
+                        table_root,
+                        &cell.record,
+                    )?;
+                    result.push(cols);
+                    found = true;
+                }
+                let next = i + 1;
+                if next < p.cell_pointers.len() {
+                    let cell = &p.cells[&p.cell_pointers[next]];
+                    let page_number = cell.child_page_number as u64;
+                    let page = BTreePage::from_file(file, db_header, page_number)?;
+                    let parent_state = if found {
+                        PageState::At(next)
+                    } else {
+                        PageState::Last(next)
+                    };
+                    stack.push((parent_state, BTreePage::IndexInterior(p)));
+                    stack.push((PageState::New, page));
+                } else {
+                    let page_number = p.page_header.rightmost_pointer.unwrap() as u64;
+                    let page = BTreePage::from_file(file, db_header, page_number)?;
+                    stack.push((PageState::New, page));
+                }
+            }
+            (PageState::Last(i), BTreePage::IndexInterior(p)) => {
+                let cell = &p.cells[&p.cell_pointers[i]];
+                let page_number = cell.child_page_number as u64;
+                let page = BTreePage::from_file(file, db_header, page_number)?;
+                stack.push((PageState::New, page));
+            }
+            (_, BTreePage::IndexLeaf(p)) => {
+                let r = p.cell_pointers.binary_search_by_key(key, |ptr| {
+                    let cell = &p.cells[ptr];
+                    cell.record.clone()
+                });
+                let mut i = r.unwrap_or_else(|i| i);
+                while i < p.cell_pointers.len() {
+                    let cell = &p.cells[&p.cell_pointers[i]];
+                    if cell.record.columns[0..key_len] == key.columns[0..key_len] {
+                        let cols = find_record(
+                            file,
+                            db_header,
+                            table_schema,
+                            col_specs,
+                            table_root,
+                            &cell.record,
+                        )?;
+                        result.push(cols);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            (_, page) => bail!("Not an index page {}", page.page_type()),
+        }
+    }
+
+    Ok(result)
+}
+
+fn find_record(
+    file: &mut std::fs::File,
+    db_header: &DbHeader,
+    table_schema: &CreateTableStatement,
+    col_specs: &[ColSpec],
+    root_page_number: u64,
+    index_record: &record::Record,
+) -> Result<Vec<column::Column>> {
+    let rowid = index_record.columns.last().unwrap().to_integer()?;
+    let result = find_by_rowid(file, db_header, rowid, root_page_number)?
+        .ok_or_else(|| anyhow!("Impossible: now record for rowid {}", rowid));
+    result.map(|rec| collect_cells(rowid, &rec, Some(table_schema), col_specs))
+}
+
+fn find_by_rowid(
+    file: &mut std::fs::File,
+    db_header: &DbHeader,
+    rowid: u64,
+    root_page_number: u64,
+) -> Result<Option<record::Record>> {
+    let mut curr_page = BTreePage::from_file(file, db_header, root_page_number)?;
+    let result = loop {
+        match &curr_page {
+            BTreePage::Interior(p) => {
+                let r = p.cell_pointers.binary_search_by_key(&rowid, |ptr| {
+                    let cell = &p.cells[ptr];
+                    cell.rowid as u64
+                });
+                match r {
+                    Result::Ok(i) => {
+                        let cell = &p.cells[&p.cell_pointers[i]];
+                        let page_number = cell.child_page_number as u64;
+                        curr_page = BTreePage::from_file(file, db_header, page_number)?;
+                    }
+                    Err(i) => {
+                        let page_number = if i < p.cell_pointers.len() {
+                            p.cells[&p.cell_pointers[i]].child_page_number as u64
+                        } else {
+                            p.page_header.rightmost_pointer.unwrap() as u64
+                        };
+                        curr_page = BTreePage::from_file(file, db_header, page_number)?;
+                    }
+                }
+            }
+            BTreePage::Leaf(p) => {
+                let r = p.cell_pointers.binary_search_by_key(&rowid, |ptr| {
+                    let cell = &p.cells[ptr];
+                    cell.rowid as u64
+                });
+                match r {
+                    Result::Ok(i) => break Some(p.cells[&p.cell_pointers[i]].record.clone()),
+                    Err(_) => break None,
+                }
+            }
+            _ => bail!("Not a table page {}", curr_page.page_type()),
+        }
+    };
+    Ok(result)
+}
+
+fn process_aggregation(
+    select_spec: &SelectSpec,
+    results: Vec<Vec<column::Column>>,
+) -> Vec<Vec<column::Column>> {
     if select_spec.agg_specs.len() == 0 {
-        Ok(results)
+        results
     } else {
         let mut agg_results: Vec<column::Column> = Vec::new();
         for agg_spec in &select_spec.agg_specs {
             agg_results.push(agg_spec.eval(&results));
         }
-        Ok(vec![agg_results])
+        vec![agg_results]
     }
-}
-
-fn collect_leaf_cells(
-    cells: Vec<BTreeLeafCell>,
-    schema: Option<&CreateTableStatement>,
-    select_spec: &SelectSpec,
-) -> Result<Vec<Vec<column::Column>>> {
-    let mut results: Vec<Vec<column::Column>> = Vec::new();
-    for cell in cells {
-        if select_spec.satisfied_by(schema, &cell.record)? {
-            let mut selected_columns: Vec<column::Column> = Vec::new();
-            for col_spec in &select_spec.col_specs {
-                match col_spec {
-                    ColSpec::Star => {
-                        cell.record.columns.iter().enumerate().for_each(|(i, col)| {
-                            if schema.is_some_and(|sc| schema::index_is_rowid(i, sc)) {
-                                selected_columns.push(column::Column::U64(cell.rowid as u64));
-                            } else {
-                                selected_columns.push(col.clone());
-                            }
-                        });
-                    }
-                    ColSpec::Column(i) => {
-                        if schema.is_some_and(|sc| schema::index_is_rowid(*i, sc)) {
-                            selected_columns.push(column::Column::U64(cell.rowid as u64));
-                        } else {
-                            selected_columns.push(cell.record.columns[*i].clone());
-                        }
-                    }
-                }
-            }
-            results.push(selected_columns);
-        }
-    }
-    Ok(results)
 }
 
 fn get_table_name(stmt: &SelectStatement) -> Result<&str> {
@@ -283,7 +555,7 @@ fn to_colspec(column: &Column, schema: &CreateTableStatement) -> Result<ColSpec>
             column.name
         );
     }
-    let col_index = index_in_schema(column.name.as_ref(), schema)?;
+    let col_index = schema::index_in_schema(column.name.as_ref(), schema)?;
     Ok(ColSpec::Column(col_index))
 }
 
@@ -292,7 +564,7 @@ fn to_aggspec(column: &Column, schema: &CreateTableStatement) -> Result<AggSpec>
         match function_box.as_ref() {
             FunctionExpression::CountStar => Ok(AggSpec::Count(ColSpec::Star)),
             FunctionExpression::Count(FunctionArguments::Column(column), _) => {
-                let col_index = index_in_schema(column.name.as_ref(), schema)?;
+                let col_index = schema::index_in_schema(column.name.as_ref(), schema)?;
                 Ok(AggSpec::Count(ColSpec::Column(col_index)))
             }
             other => bail!("Function not supported: {}", other),
@@ -300,12 +572,4 @@ fn to_aggspec(column: &Column, schema: &CreateTableStatement) -> Result<AggSpec>
     } else {
         bail!("Impossible: using col spec column as function {}", column)
     }
-}
-
-pub fn index_in_schema(column_name: &str, schema: &CreateTableStatement) -> Result<usize> {
-    schema
-        .fields
-        .iter()
-        .position(|field| field.column.name == column_name)
-        .ok_or_else(|| anyhow!("Column not in schema: {}", column_name))
 }

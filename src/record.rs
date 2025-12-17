@@ -1,11 +1,30 @@
 use anyhow::*;
+use ordered_float::OrderedFloat;
+use std::fmt::{self, Write};
 use std::result::Result::Ok;
 
 use crate::column::Column;
 use crate::varint;
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Record {
     pub columns: Vec<Column>,
+}
+
+impl fmt::Display for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        f.write_char('[')?;
+        for column in &self.columns {
+            if first {
+                first = false;
+            } else {
+                f.write_str(" | ")?;
+            }
+            write!(f, "{}", column)?;
+        }
+        f.write_char(']')
+    }
 }
 
 impl<'a> Record {
@@ -25,10 +44,12 @@ impl<'a> Record {
             offset += len;
         }
 
-        //println!("Number of columns = {}", columns.len());
-
-        let record = Record { columns };
+        let record = Self { columns };
         Ok(record)
+    }
+
+    pub fn from_columns(columns: Vec<Column>) -> Self {
+        Self { columns }
     }
 
     fn serial_type_len(serial_type: i64) -> usize {
@@ -89,7 +110,7 @@ impl<'a> Record {
                 bytes[data_offset + 6],
                 bytes[data_offset + 7],
             ])),
-            7 => Column::F64(f64::from_bits(u64::from_be_bytes([
+            7 => Column::F64(OrderedFloat::from(f64::from_bits(u64::from_be_bytes([
                 bytes[data_offset],
                 bytes[data_offset + 1],
                 bytes[data_offset + 2],
@@ -98,7 +119,7 @@ impl<'a> Record {
                 bytes[data_offset + 5],
                 bytes[data_offset + 6],
                 bytes[data_offset + 7],
-            ]))),
+            ])))),
             8 => Column::Zero,
             9 => Column::One,
             n if n >= 12 && n % 2 == 0 => {

@@ -1,6 +1,7 @@
 use anyhow::*;
 use std::fs::File;
 use std::io::{SeekFrom, prelude::*};
+use std::collections::HashMap;
 
 use crate::record::Record;
 use crate::varint;
@@ -35,6 +36,8 @@ impl DbHeader {
 pub enum BTreePage {
     Leaf(Page<BTreeLeafCell>),
     Interior(Page<BTreeInteriorCell>),
+    IndexLeaf(Page<BTreeIndexLeafCell>),
+    IndexInterior(Page<BTreeIndexInteriorCell>),
 }
 
 impl BTreePage {
@@ -55,50 +58,84 @@ impl BTreePage {
         };
 
         let reserved = page[page.len() - (db_header.get_reserved_space_size() as usize)..].to_vec();
-        
+
         match page_header.page_type {
             0x0D => {
-                let mut cells: Vec<BTreeLeafCell> = Vec::with_capacity(cell_pointers.len());
+                let mut cells: HashMap<u16, BTreeLeafCell> = HashMap::with_capacity(cell_pointers.len());
                 for cell_pointer in &cell_pointers {
                     let cell = BTreeLeafCell::from_page(&page, db_header, *cell_pointer as usize)?;
-                    cells.push(cell);
+                    cells.insert(*cell_pointer, cell);
                 }
                 Ok(BTreePage::Leaf(Page::<BTreeLeafCell> {
                     page_header,
+                    cell_pointers,
                     cells,
                     reserved,
                 }))
             }
             0x05 => {
-                let mut cells: Vec<BTreeInteriorCell> = Vec::with_capacity(cell_pointers.len());
+                let mut cells: HashMap<u16, BTreeInteriorCell> = HashMap::with_capacity(cell_pointers.len());
                 for cell_pointer in &cell_pointers {
                     let cell = BTreeInteriorCell::from_page(&page[*cell_pointer as usize..]);
-                    cells.push(cell);
+                    cells.insert(*cell_pointer, cell);
                 }
-
                 Ok(BTreePage::Interior(Page::<BTreeInteriorCell> {
                     page_header,
-                    cells, 
+                    cell_pointers,
+                    cells,
                     reserved,
                 }))
             }
-            _ => bail!("Unsuported page type {}", page_header.page_type),
+            0x0A => {
+                let mut cells: HashMap<u16, BTreeIndexLeafCell> = HashMap::with_capacity(cell_pointers.len());
+                for cell_pointer in &cell_pointers {
+                    let cell = BTreeIndexLeafCell::from_page(&page, db_header, *cell_pointer as usize)?;
+                    cells.insert(*cell_pointer, cell);
+                }
+                Ok(BTreePage::IndexLeaf(Page::<BTreeIndexLeafCell> {
+                    page_header,
+                    cell_pointers,
+                    cells,
+                    reserved,
+                }))
+            }
+            0x02 => {
+                let mut cells: HashMap<u16, BTreeIndexInteriorCell> = HashMap::with_capacity(cell_pointers.len());
+                for cell_pointer in &cell_pointers {
+                    let cell = BTreeIndexInteriorCell::from_page(
+                        &page,
+                        db_header,
+                        *cell_pointer as usize,
+                    )?;
+                    cells.insert(*cell_pointer, cell);
+                }
+                Ok(BTreePage::IndexInterior(Page::<BTreeIndexInteriorCell> {
+                    page_header,
+                    cell_pointers,
+                    cells,
+                    reserved,
+                }))
+            }
+            _ => bail!("Unexpected page type {}", page_header.page_type),
+        }
+    }
+
+    fn get_header(&self) -> &BTreePgHdr {
+        match self {
+            BTreePage::Leaf(page) => page.get_header(),
+            BTreePage::Interior(page) => page.get_header(),
+            BTreePage::IndexLeaf(page) => page.get_header(),
+            BTreePage::IndexInterior(page) => page.get_header(),
         }
     }
 
     pub fn num_cells(&self) -> u16 {
-        match self {
-            BTreePage::Leaf(page) => page.get_header().num_cells,
-            BTreePage::Interior(page) => page.get_header().num_cells,
-        }
+        self.get_header().num_cells
     }
 
     #[allow(dead_code)]
     pub fn page_type(&self) -> u8 {
-        match self {
-            BTreePage::Leaf(page) => page.get_header().page_type,
-            BTreePage::Interior(page) => page.get_header().page_type,
-        }
+        self.get_header().page_type
     }
 
     fn read_page(file: &mut File, page_number: u64, page_size: u16) -> Result<Vec<u8>> {
@@ -121,19 +158,22 @@ impl BTreePage {
 }
 
 #[allow(dead_code)]
-pub struct Page<C> {
+#[derive(Clone)]
+pub struct Page<C> where C: Clone {
     pub page_header: BTreePgHdr,
-    pub cells: Vec<C>,
+    pub cell_pointers: Vec<u16>,
+    pub cells: HashMap<u16, C>,
     pub reserved: Vec<u8>,
 }
 
-impl<C> Page<C> {
+impl<C: Clone> Page<C> {
     pub fn get_header(&self) -> &BTreePgHdr {
         &self.page_header
     }
 }
 
 #[allow(dead_code)]
+#[derive(Clone)]
 pub struct BTreePgHdr {
     pub page_type: u8,
     pub first_freeblock: u16,
@@ -168,6 +208,7 @@ impl BTreePgHdr {
 }
 
 #[allow(dead_code)]
+#[derive(Clone)]
 pub struct BTreeLeafCell {
     pub record_size: i64,
     pub rowid: i64,
@@ -178,7 +219,7 @@ pub struct BTreeLeafCell {
 impl BTreeLeafCell {
     pub fn from_page(page: &[u8], db_header: &DbHeader, cell_pointer: usize) -> Result<Self> {
         let usable_size = db_header.get_usable_size();
-        let max_local: usize = (usable_size as usize - 35) * 64 / 255 - 23;
+        let max_local: usize = (usable_size as usize - 12) * 64 / 255 - 23;
 
         let mut offset = cell_pointer;
         let (payload_size, len) = varint::varint(&page[offset..]);
@@ -210,8 +251,8 @@ impl BTreeLeafCell {
     }
 }
 
-
 #[allow(unused)]
+#[derive(Clone)]
 pub struct BTreeInteriorCell {
     pub child_page_number: u32,
     pub rowid: i64,
@@ -221,6 +262,97 @@ impl BTreeInteriorCell {
     pub fn from_page(page: &[u8]) -> Self {
         let cell_ptr = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
         let (rowid, _) = varint::varint(&page[4..]);
-        Self { child_page_number: cell_ptr, rowid }
+        Self {
+            child_page_number: cell_ptr,
+            rowid,
+        }
+    }
+}
+
+#[allow(unused)]
+#[derive(Clone)]
+pub struct BTreeIndexLeafCell {
+    pub record_size: i64, // varint
+    pub record: Record,
+    pub first_overflow_pointer: Option<u32>,
+}
+
+impl BTreeIndexLeafCell {
+    pub fn from_page(page: &[u8], db_header: &DbHeader, cell_pointer: usize) -> Result<Self> {
+        let usable_size = db_header.get_usable_size();
+        let max_local: usize = (usable_size as usize - 12) * 64 / 255 - 23;
+
+        let mut offset = cell_pointer;
+        let (payload_size, len) = varint::varint(&page[offset..]);
+        let has_overflow = payload_size > (max_local as i64);
+        offset += len;
+
+        let payload = page[offset..offset + (payload_size as usize)].to_vec();
+        offset += payload_size as usize;
+
+        let first_overflow_pointer = if has_overflow {
+            Some(u32::from_be_bytes([
+                page[offset],
+                page[offset + 1],
+                page[offset + 2],
+                page[offset + 3],
+            ]))
+        } else {
+            None
+        };
+        Ok(BTreeIndexLeafCell {
+            record_size: payload_size,
+            record: Record::new(&payload)?,
+            first_overflow_pointer,
+        })
+    }
+}
+
+#[allow(unused)]
+#[derive(Clone)]
+pub struct BTreeIndexInteriorCell {
+    pub child_page_number: u32,
+    pub record_size: i64, // varint
+    pub record: Record,
+    pub first_overflow_pointer: Option<u32>,
+}
+
+impl BTreeIndexInteriorCell {
+    pub fn from_page(page: &[u8], db_header: &DbHeader, cell_pointer: usize) -> Result<Self> {
+        let usable_size = db_header.get_usable_size();
+        let max_local: usize = (usable_size as usize - 12) * 64 / 255 - 23;
+
+        let mut offset = cell_pointer;
+        let cell_ptr = u32::from_be_bytes([
+            page[offset],
+            page[offset + 1],
+            page[offset + 2],
+            page[offset + 3],
+        ]);
+        offset += 4;
+
+        let (payload_size, len) = varint::varint(&page[offset..]);
+        let has_overflow = payload_size > (max_local as i64);
+        offset += len;
+
+        let payload = page[offset..offset + (payload_size as usize)].to_vec();
+        offset += payload_size as usize;
+
+        let first_overflow_pointer = if has_overflow {
+            Some(u32::from_be_bytes([
+                page[offset],
+                page[offset + 1],
+                page[offset + 2],
+                page[offset + 3],
+            ]))
+        } else {
+            None
+        };
+        Ok(BTreeIndexInteriorCell {
+            child_page_number: cell_ptr,
+            record_size: payload_size,
+            record: Record::new(&payload)?,
+            first_overflow_pointer,
+        })
     }
 }

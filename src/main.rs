@@ -4,6 +4,7 @@ use std::{fmt::Display, fs::File};
 
 mod column;
 mod condition;
+mod index;
 mod page;
 mod record;
 mod schema;
@@ -52,7 +53,7 @@ fn table_names(database_path: &str) -> Result<Vec<String>> {
     let db_header = page::DbHeader::from_file(&mut file)?;
 
     let select_spec = select::SelectSpec::for_master_table().with_col(select::ColSpec::Column(1));
-    let result = select::basic_select(
+    let result = select::full_scan_select(
         &mut file,
         &db_header,
         None,

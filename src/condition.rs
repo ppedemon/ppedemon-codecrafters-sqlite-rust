@@ -1,11 +1,13 @@
+use std::collections::{HashSet, VecDeque};
+
 use anyhow::*;
 use nom_sql::{
-    ConditionBase, ConditionExpression, ConditionTree, CreateTableStatement, Literal, Operator,
-    Real, SqlType,
+    ConditionBase, ConditionExpression, ConditionTree, CreateTableStatement,
+    Literal, Operator, Real, SqlType,
 };
 
 use crate::column::Column;
-use crate::select::index_in_schema;
+use crate::schema::index_in_schema;
 
 pub trait Eval {
     fn eval(&self, schema: &CreateTableStatement, row: &[Column]) -> Result<Literal>;
@@ -15,6 +17,7 @@ impl Eval for ConditionExpression {
     fn eval(&self, schema: &CreateTableStatement, row: &[Column]) -> Result<Literal> {
         match self {
             ConditionExpression::ComparisonOp(cond) => eval_cond(cond, schema, row),
+            ConditionExpression::LogicalOp(cond) => eval_logical(cond, schema, row),
             ConditionExpression::Base(cond) => eval_base_cond(cond, schema, row),
             _ => bail!("Not supported condition {}", self),
         }
@@ -35,6 +38,26 @@ fn eval_cond(
             } else {
                 0
             }))
+        }
+        _ => bail!("Unsupported condition {}", cond.operator),
+    }
+}
+
+fn eval_logical(
+    cond: &ConditionTree,
+    schema: &CreateTableStatement,
+    row: &[Column],
+) -> Result<Literal> {
+    match cond.operator {
+        Operator::And => {
+            let eval_left = cond.left.eval(schema, row)?;
+            let eval_right = cond.right.eval(schema, row)?;
+            match (eval_left, eval_right) {
+                (Literal::Integer(left), Literal::Integer(right)) => {
+                    Ok(Literal::Integer(if left & right == 0 { 0 } else { 1 }))
+                }
+                _ => bail!("Invalid condition {}", cond.operator),
+            }
         }
         _ => bail!("Unsupported condition {}", cond.operator),
     }
@@ -87,5 +110,65 @@ fn int_to_literal(n: u64, sql_type: &SqlType) -> Literal {
             Literal::from(n)
         }
         _ => panic!("Not a numeric type {}", sql_type),
+    }
+}
+
+pub trait ConditionLiterals<'a> {
+    fn literals(&'a self) -> HashSet<(&'a str, &'a Operator, &'a Literal)>;
+}
+
+impl<'a> ConditionLiterals<'a> for ConditionExpression {
+    fn literals(&'a self) -> HashSet<(&'a str, &'a Operator, &'a Literal)> {
+        let mut s = HashSet::<(&'a str, &'a Operator, &'a Literal)>::new();
+        let mut q = VecDeque::<&Self>::new();
+        q.push_back(self);
+        while let Some(ce) = q.pop_front() {
+            match ce {
+                ConditionExpression::ComparisonOp(cond) | ConditionExpression::LogicalOp(cond) => {
+                    match (cond.left.as_ref(), cond.right.as_ref()) {
+                        (
+                            ConditionExpression::Base(ConditionBase::Field(column)),
+                            ConditionExpression::Base(ConditionBase::Literal(lit)),
+                        ) => {
+                            s.insert((column.name.as_str(), &cond.operator, lit));
+                        }
+                        _ => {
+                            q.push_back(&cond.left);
+                            q.push_back(&cond.right);
+                        }
+                    }
+                }
+                ConditionExpression::NegationOp(ce) | ConditionExpression::Bracketed(ce) => {
+                    q.push_back(ce);
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+pub fn literal_to_col(lit: &Literal) -> Result<Column> {
+    match lit {
+        Literal::Null => Ok(Column::Null),
+        Literal::Integer(0) => Ok(Column::Zero),
+        Literal::Integer(1) => Ok(Column::One),
+        Literal::Integer(n) => literal_to_col(&Literal::UnsignedInteger(*n as u64)),
+        Literal::UnsignedInteger(n) => match n {
+            0..255 => Ok(Column::U8(*n as u8)),
+            0..65_535 => Ok(Column::U16(*n as u16)),
+            0..16_777_215 => Ok(Column::U24(*n as u32)),
+            0..4_294_967_295 => Ok(Column::U32(*n as u32)),
+            0..281_474_976_710_655 => Ok(Column::U48(*n as u64)),
+            _ => Ok(Column::U64(*n as u64)),
+        },
+        Literal::FixedPoint(real) => {
+            let int_f = real.integral as f64;
+            let frac_f = (real.fractional as f64) / (i32::MAX as f64 + 1.0);
+            Ok(Column::F64(ordered_float::OrderedFloat(int_f + frac_f)))
+        }
+        Literal::String(s) => Ok(Column::Text(s.to_owned())),
+        Literal::Blob(bytes) => Ok(Column::Blob(bytes.to_owned())),
+        _ => bail!("Unsupported column type: {:?}", lit),
     }
 }
