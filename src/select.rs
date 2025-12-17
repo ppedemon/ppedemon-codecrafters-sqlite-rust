@@ -439,7 +439,7 @@ fn find_record(
 ) -> Result<Vec<column::Column>> {
     let rowid = index_record.columns.last().unwrap().to_integer()?;
     let result = find_by_rowid(file, db_header, rowid, root_page_number)?
-        .ok_or_else(|| anyhow!("Impossible: now record for rowid {}", rowid));
+        .ok_or_else(|| anyhow!("Impossible: no record for rowid {}", rowid));
     result.map(|rec| collect_cells(rowid, &rec, Some(table_schema), col_specs))
 }
 
